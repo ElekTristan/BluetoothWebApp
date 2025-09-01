@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <title>BLE Parameter Console</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { font-family: system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif; }
+    body { margin: 24px; }
+    header { display:flex; gap:12px; align-items:center; margin-bottom:16px; }
+    button { padding:10px 14px; border-radius:10px; border:1px solid #ccc; cursor:pointer; }
+    button.primary { background:#0b63ff; color:white; border-color:#0b63ff; }
+    .muted { color:#666; }
+    #status { margin-left:auto; }
+    table { width:100%; border-collapse:collapse; margin-top:12px; }
+    th, td { border-bottom:1px solid #eee; padding:8px 6px; vertical-align:middle; }
+    th { text-align:left; background:#fafafa; position:sticky; top:0; }
+    input[type="number"], input[type="text"], select {
+      padding:6px 8px; border:1px solid #ccc; border-radius:8px; width: 100%;
+    }
+    .row { display:flex; gap:8px; align-items:center; }
+    .unit { white-space:nowrap; color:#555; min-width:3ch; text-align:center; }
+    .ro { color:#888; }
+    .ok { color:#1e8e3e; }
+    .err { color:#b00020; }
+    .small { font-size:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <button id="btnConnect" class="primary">Verbinden</button>
+    <button id="btnReload">Neu laden</button>
+    <div id="status" class="muted">Nicht verbunden</div>
+  </header>
+
+  <div class="small muted">
+    Hinweis: iOS Safari unterstützt Web Bluetooth nicht. Nutze Chrome Desktop/Android (oder Bluefy/WebBLE).
+  </div>
+
+  <table id="paramTable">
+    <thead>
+      <tr>
+        <th style="width:34%">Parameter</th>
+        <th style="width:44%">Wert</th>
+        <th style="width:10%">Einheit</th>
+        <th style="width:12%">Status</th>
+      </tr>
+    </thead>
+    <tbody id="paramBody"></tbody>
+  </table>
+
+<script>
+  /* =========== UUIDs =========== */ 
+  const SERVICE_UUID = '12345678-1234-5678-1234-56789abc0010'; 
+  const UUID_COUNT   = '0000a010-0000-1000-8000-00805f9b34fb'; 
+  const UUID_INDEX   = '0000a011-0000-1000-8000-00805f9b34fb'; 
+  const UUID_META    = '0000a012-0000-1000-8000-00805f9b34fb'; 
+  const UUID_VALUE   = '0000a013-0000-1000-8000-00805f9b34fb'; 
+  // optional: const UUID_SNAPSHOT = '...';
+
+  /* =========== BLE Session =========== */
+  let device, server, service;
+  let chCount, chIndex, chMeta, chValue;
+
+  const ui = {
+    status: document.getElementById('status'),
+    btnConnect: document.getElementById('btnConnect'),
+    btnReload: document.getElementById('btnReload'),
+    tbody: document.getElementById('paramBody'),
+  };
+
+  ui.btnConnect.addEventListener('click', connectFlow);
+  ui.btnReload.addEventListener('click', () => loadAllParams().catch(showError));
+
+  function setStatus(text, cls='muted') {
+    ui.status.className = cls;
+    ui.status.textContent = text;
+  }
+
+  async function connectFlow() {
+    try {
+      setStatus('Geräteauswahl …');
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [SERVICE_UUID]
+      });
+      device.addEventListener('gattserverdisconnected', () => setStatus('Getrennt', 'err'));
+      setStatus('Verbinden …');
+      server = await device.gatt.connect();
+      setStatus('Service öffnen …');
+      service = await server.getPrimaryService(SERVICE_UUID);
+      [chCount, chIndex, chMeta, chValue] = await Promise.all([
+        service.getCharacteristic(UUID_COUNT),
+        service.getCharacteristic(UUID_INDEX),
+        service.getCharacteristic(UUID_META),
+        service.getCharacteristic(UUID_VALUE),
+      ]);
+      setStatus('Verbunden', 'ok');
+      await loadAllParams();
+    } catch (e) { showError(e); }
+  }
+
+  async function loadAllParams() {
+    ui.tbody.innerHTML = '';
+    const count = await readU16(chCount);
+    console.log('COUNT =', count);
+    setStatus(`Verbunden – COUNT=${count}`, 'ok');
+
+    console.log("Service:", service);
+    console.log("Count Char:", chCount);
+    console.log("Index Char:", chIndex);
+    console.log("Meta Char:", chMeta);
+    console.log("Value Char:", chValue);
+
+    for (let i = 0; i < count; i++) {
+      await writeU16(chIndex, i);
+      const metaJson = await readUTF8(chMeta);
+      let meta;
+      try { meta = JSON.parse(metaJson); }
+      catch { meta = { id: i, name: `Param${i}`, type: 'u32', min:0, max:0xFFFFFFFF, unit:'', rw:true }; }
+      const value = await readValueTyped(chValue, meta.type);
+      addRow(i, meta, value);
+    }
+  }
+
+  /* ===========
+    UI Builder
+    =========== */
+  function addRow(idx, meta, value) {
+    const tr = document.createElement('tr');
+    const tdName  = document.createElement('td');
+    const tdInput = document.createElement('td');
+    const tdUnit  = document.createElement('td');
+    const tdStat  = document.createElement('td');
+
+    tdName.innerHTML = `<div><strong>${escapeHtml(meta.name ?? ('Param '+idx))}</strong><div class="small muted">ID ${idx} • Typ ${meta.type}${meta.min!=null?` • ${meta.min}..${meta.max}`:''}</div></div>`;
+
+    let inputEl;
+    if (meta.type === 'bool') {
+      inputEl = document.createElement('input');
+      inputEl.type = 'checkbox';
+      inputEl.checked = !!value;
+      inputEl.disabled = meta.rw === false;
+    } else if (meta.type === 'enum' && Array.isArray(meta.choices)) {
+      const sel = document.createElement('select');
+      for (const ch of meta.choices) {
+        const opt = document.createElement('option');
+        opt.value = ch.value;
+        opt.textContent = ch.label ?? String(ch.value);
+        if (String(ch.value) === String(value)) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.disabled = meta.rw === false;
+      inputEl = sel;
+    } else if (meta.type === 'f32') {
+      inputEl = document.createElement('input');
+      inputEl.type = 'number';
+      inputEl.step = meta.step ?? 'any';
+      if (meta.min != null) inputEl.min = meta.min;
+      if (meta.max != null) inputEl.max = meta.max;
+      inputEl.value = value;
+      inputEl.disabled = meta.rw === false;
+    } else {
+      // Ganzzahlen (u8/u16/u32/i32 etc.)
+      inputEl = document.createElement('input');
+      inputEl.type = 'number';
+      inputEl.step = meta.step ?? '1';
+      if (meta.min != null) inputEl.min = meta.min;
+      if (meta.max != null) inputEl.max = meta.max;
+      inputEl.value = value;
+      inputEl.disabled = meta.rw === false;
+    }
+
+    // Debounced Write bei Änderung
+    let t;
+    inputEl.addEventListener('input', () => {
+      tdStat.textContent = '…';
+      tdStat.className = 'muted';
+      clearTimeout(t);
+      t = setTimeout(() => doWrite(idx, meta, inputEl, tdStat).catch(showError), 200);
+    });
+
+    tdInput.appendChild(inputEl);
+    tdUnit.textContent = meta.unit ?? '';
+    if (meta.rw === false) {
+      tdStat.innerHTML = '<span class="ro">read-only</span>';
+    } else {
+      tdStat.textContent = 'ok';
+      tdStat.className = 'ok';
+    }
+
+    tr.append(tdName, tdInput, tdUnit, tdStat);
+    ui.tbody.appendChild(tr);
+  }
+
+  async function doWrite(idx, meta, inputEl, tdStat) {
+    // INDEX setzen, dann VALUE schreiben
+    await writeU16(chIndex, idx);
+
+    let v = null;
+    if (meta.type === 'bool') v = !!inputEl.checked;
+    else if (meta.type === 'enum') v = inputEl.value;
+    else if (meta.type === 'f32') v = parseFloat(inputEl.value);
+    else v = parseInt(inputEl.value, 10);
+
+    await writeValueTyped(chValue, meta.type, v);
+
+    tdStat.textContent = 'gespeichert';
+    tdStat.className = 'ok';
+  }
+
+  /* ===========
+    BLE Utils
+    =========== */
+  async function readU16(ch) {
+    const dv = await ch.readValue();
+    return dv.getUint8(0) | (dv.getUint8(1) << 8);
+  }
+
+  async function writeU16(ch, v) {
+    const b = new Uint8Array([v & 0xFF, (v >> 8) & 0xFF]);
+    await ch.writeValue(b);
+  }
+
+  async function readUTF8(ch) {
+    const v = await ch.readValue();
+    // DataView → Uint8Array → String (UTF-8)
+    const u8 = new Uint8Array(v.buffer);
+    // Trimmen bei Nullterminierung
+    const end = u8.indexOf(0);
+    const slice = end >= 0 ? u8.slice(0, end) : u8;
+    return new TextDecoder('utf-8').decode(slice);
+  }
+
+  async function readValueTyped(ch, type) {
+    const dv = await ch.readValue();
+    switch (type) {
+      case 'bool': return dv.getUint8(0) !== 0;
+      case 'u8':   return dv.getUint8(0);
+      case 'i8':   return dv.getInt8(0);
+      case 'u16':  return dv.getUint8(0) | (dv.getUint8(1)<<8);
+      case 'i16':  return (dv.getInt8(0)) | (dv.getInt8(1)<<8);
+      case 'u32':  return (dv.getUint8(0)) | (dv.getUint8(1)<<8) | (dv.getUint8(2)<<16) | (dv.getUint8(3)<<24);
+      case 'i32':  return (dv.getInt8(0)) | (dv.getInt8(1)<<8) | (dv.getInt8(2)<<16) | (dv.getInt8(3)<<24);
+      case 'f32':  return dv.getFloat32(0, true);
+      case 'enum': return dv.getUint8(0); // oder u16/u32 je nach Firmware
+      default:     return dv.getUint8(0); // fallback
+    }
+  }
+
+  async function writeValueTyped(ch, type, v) {
+    let bytes;
+    switch (type) {
+      case 'bool':
+        bytes = new Uint8Array([v ? 1 : 0]); break;
+      case 'u8':
+        bytes = new Uint8Array([v & 0xFF]); break;
+      case 'i8': {
+        const b = new Int8Array(1); b[0] = v|0; bytes = new Uint8Array(b.buffer); break;
+      }
+      case 'u16': {
+        const b0 = v & 0xFF, b1 = (v>>8) & 0xFF;
+        bytes = new Uint8Array([b0, b1]); break;
+      }
+      case 'i16': {
+        const view = new DataView(new ArrayBuffer(2));
+        view.setInt16(0, v, true); bytes = new Uint8Array(view.buffer); break;
+      }
+      case 'u32': {
+        const b0 =  v        & 0xFF;
+        const b1 = (v >> 8)  & 0xFF;
+        const b2 = (v >>16)  & 0xFF;
+        const b3 = (v >>24)  & 0xFF;
+        bytes = new Uint8Array([b0,b1,b2,b3]); break;
+      }
+      case 'i32': {
+        const view = new DataView(new ArrayBuffer(4));
+        view.setInt32(0, v, true); bytes = new Uint8Array(view.buffer); break;
+      }
+      case 'f32': {
+        const view = new DataView(new ArrayBuffer(4));
+        view.setFloat32(0, v, true); bytes = new Uint8Array(view.buffer); break;
+      }
+      case 'enum': {
+        // hier als 1-Byte Wert – bei u16/u32 bitte anpassen
+        bytes = new Uint8Array([Number(v) & 0xFF]); break;
+      }
+      default:
+        bytes = new Uint8Array([Number(v) & 0xFF]);
+    }
+    await ch.writeValue(bytes);
+  }
+
+  /* ===========
+    Helpers
+    =========== */
+  function escapeHtml(s='') {
+    return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m]));
+  }
+  function showError(e) {
+    console.error(e);
+    setStatus(`Fehler: ${e?.message ?? e}`, 'err');
+  }
+
+  </script>
+</body>
+</html>
